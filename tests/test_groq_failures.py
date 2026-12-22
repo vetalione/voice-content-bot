@@ -1,20 +1,20 @@
-"""Groq failure handling: 429s, permanent errors, and owner notification.
-
-The rule under test: a Groq problem must surface loudly and must never cause a
-silent switch to a paid provider.
-"""
+"""Groq failure handling: 429s, permanent errors, and owner notification."""
 
 from __future__ import annotations
+
+import asyncio
 
 import httpx
 import pytest
 
 from app.config import Settings
 from app.models.media import SourceMode
+from app.services.audio import AudioChunk
 from app.services.dedupe import TTLDedupeStore
 from app.services.groq_client import GroqClient, GroqError, GroqQuotaError
 from app.services.jobs import JobRunner
 from app.services.processor import RecordingProcessor
+from app.services.transcription import GroqTranscriber
 from app.utils.retry import RetryableError, retry_async
 from tests.conftest import FakeDelivery, FakeTranscriber, make_job_request
 from tests.test_pipeline import build_pipeline
@@ -86,7 +86,14 @@ async def test_transcription_upload_filename(settings, tmp_path, suffix):
     assert path.read_bytes() == audio
 
 
-async def test_rate_limit_is_retried_then_raised_as_quota_error(settings, monkeypatch):
+@pytest.fixture
+def voice_file(tmp_path):
+    path = tmp_path / "source.ogg"
+    path.write_bytes(b"OggS")
+    return path
+
+
+async def test_rate_limit_is_retried_then_raised_as_quota_error(settings, voice_file, monkeypatch):
     monkeypatch.setattr("app.utils.retry.asyncio.sleep", _no_sleep)
     settings = settings.model_copy(update={"groq_max_retries": 2, "groq_retry_base_delay": 0.0})
     calls = {"count": 0}
@@ -101,36 +108,26 @@ async def test_rate_limit_is_retried_then_raised_as_quota_error(settings, monkey
 
     client = make_client(settings, handler)
     with pytest.raises(GroqQuotaError) as excinfo:
-        await client.chat_json(system="s", user="u", label="miner")
-    await client.aclose()
+        await client.transcribe_file(voice_file, model="whisper-large-v3")
 
     assert calls["count"] == 3, "initial attempt plus GROQ_MAX_RETRIES"
     assert "429" in str(excinfo.value)
 
 
-async def test_server_error_is_retryable(settings, monkeypatch):
+async def test_server_error_is_retryable(settings, voice_file, monkeypatch):
     monkeypatch.setattr("app.utils.retry.asyncio.sleep", _no_sleep)
     settings = settings.model_copy(update={"groq_max_retries": 1, "groq_retry_base_delay": 0.0})
-    calls = {"count": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["count"] += 1
-        if calls["count"] == 1:
-            return httpx.Response(503, text="upstream unavailable")
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": '{"teaser":"ок","timestamps":[]}'}}]},
-        )
-
-    client = make_client(settings, handler)
-    payload = await client.chat_json(system="s", user="u", label="teaser")
-    await client.aclose()
-
-    assert payload["teaser"] == "ок"
-    assert calls["count"] == 2
+    answers = [
+        httpx.Response(503, text="upstream unavailable"),
+        httpx.Response(200, json={"text": "ок"}),
+    ]
+    client = make_client(settings, lambda request: answers.pop(0))
+    payload = await client.transcribe_file(voice_file, model="whisper-large-v3")
+    assert payload["text"] == "ок"
+    assert answers == []
 
 
-async def test_invalid_api_key_is_not_retried(settings):
+async def test_invalid_api_key_is_not_retried(settings, voice_file):
     calls = {"count": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -139,68 +136,60 @@ async def test_invalid_api_key_is_not_retried(settings):
 
     client = make_client(settings, handler)
     with pytest.raises(GroqError) as excinfo:
-        await client.chat_json(system="s", user="u", label="miner")
-    await client.aclose()
+        await client.transcribe_file(voice_file, model="whisper-large-v3")
 
     assert calls["count"] == 1, "4xx other than 429 is permanent"
     assert excinfo.value.status_code == 401
     assert not isinstance(excinfo.value, GroqQuotaError)
 
 
-async def test_json_schema_rejection_falls_back_to_json_object(settings):
-    seen: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        import json as jsonlib
-
-        body = jsonlib.loads(request.content)
-        seen.append(body["response_format"]["type"])
-        if body["response_format"]["type"] == "json_schema":
-            return httpx.Response(400, json={"error": {"message": "json_schema is not supported by this model"}})
-        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
-
-    client = make_client(settings, handler)
-    payload = await client.chat_json(system="s", user="u", schema={"type": "object"}, label="miner")
-    await client.aclose()
-
-    assert seen == ["json_schema", "json_object"]
-    assert payload == {"ok": True}
-
-
-async def test_json_wrapped_in_prose_is_recovered(settings):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {"message": {"content": 'Вот результат:\n```json\n{"teaser": "ок"}\n```'}}
-                ]
-            },
-        )
-
-    client = make_client(settings, handler)
-    assert (await client.chat_json(system="s", user="u"))["teaser"] == "ок"
-    await client.aclose()
-
-
-async def test_non_json_response_raises(settings):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"choices": [{"message": {"content": "просто текст"}}]})
-
-    client = make_client(settings, handler)
-    with pytest.raises(GroqError):
-        await client.chat_json(system="s", user="u")
-    await client.aclose()
-
-
-async def test_network_failure_is_wrapped(settings):
+async def test_network_failure_is_wrapped(settings, voice_file):
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("no route to host")
 
     client = make_client(settings, handler)
     with pytest.raises(GroqError):
-        await client.chat_json(system="s", user="u")
-    await client.aclose()
+        await client.transcribe_file(voice_file, model="whisper-large-v3")
+
+
+# ------------------------------------------------------------- turbo fallback ---
+def _model_of(request: httpx.Request) -> str:
+    return "turbo" if b"whisper-large-v3-turbo" in request.content else "main"
+
+
+def _chunk(path) -> AudioChunk:
+    return AudioChunk(index=0, path=path, offset_seconds=0.0, duration=600.0)
+
+
+async def test_exhausted_hourly_limit_moves_the_chunk_to_turbo(settings, voice_file):
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(_model_of(request))
+        if seen[-1] == "main":
+            return httpx.Response(429, headers={"retry-after": "1500"}, json={"error": {}})
+        return httpx.Response(200, json={"text": "готово"})
+
+    transcriber = GroqTranscriber(make_client(settings, handler), settings)
+    # The 25-minute pause must not be slept through while turbo is free.
+    part = await asyncio.wait_for(transcriber.transcribe_chunk(_chunk(voice_file)), 5)
+
+    assert part.text == "готово"
+    assert seen == ["main", "turbo"]
+
+
+async def test_short_rate_limit_stays_on_the_main_model(settings, voice_file):
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(_model_of(request))
+        if len(seen) == 1:
+            return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {}})
+        return httpx.Response(200, json={"text": "готово"})
+
+    transcriber = GroqTranscriber(make_client(settings, handler), settings)
+    await transcriber.transcribe_chunk(_chunk(voice_file))
+    assert seen == ["main", "main"]
 
 
 # ------------------------------------------------------- failure notification ---

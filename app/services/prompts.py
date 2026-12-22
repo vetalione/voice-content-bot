@@ -59,8 +59,6 @@ class PromptLibrary:
             selected = []
             for section in sections:
                 heading = section.split("\n", 1)[0].strip()
-                if stage == "content_miner" and heading != "Topics I do NOT want published":
-                    continue
                 if heading == "Threads examples" and stage != "threads_editor":
                     continue
                 if heading == "Reels examples" and stage != "reels_editor":

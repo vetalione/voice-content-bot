@@ -88,8 +88,6 @@ class RecordingMetadata(BaseModel):
     transcript_chars: int = 0
     transcript_words: int = 0
     chunks: int = 1
-    atoms_found: int = 0
-    atoms_used: int = 0
     forwarded: bool = False
     published: bool = False
     published_message_id: int | None = None

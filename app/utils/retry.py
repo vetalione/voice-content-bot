@@ -1,7 +1,7 @@
 """Bounded async retry with exponential backoff and jitter.
 
 Deliberately conservative: Groq free-tier rate limits are the main reason we
-retry at all, and we never fall back to a different (paid) provider.
+retry at all.
 """
 
 from __future__ import annotations
@@ -34,10 +34,14 @@ async def retry_async(
     attempts: int = 3,
     base_delay: float = 5.0,
     max_delay: float = 120.0,
+    max_retry_after: float | None = None,
     label: str = "operation",
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> T:
-    """Run ``operation``, retrying only on :class:`RetryableError`."""
+    """Run ``operation``, retrying only on :class:`RetryableError`.
+
+    ``max_retry_after`` gives up early when the server asks for a longer pause.
+    """
     total = max(1, attempts)
     last_error: RetryableError | None = None
     for attempt in range(1, total + 1):
@@ -48,6 +52,8 @@ async def retry_async(
             if attempt >= total:
                 break
             delay = error.retry_after
+            if delay is not None and max_retry_after is not None and delay > max_retry_after:
+                break
             if delay is None:
                 delay = min(max_delay, base_delay * (2 ** (attempt - 1)))
                 delay += random.uniform(0, base_delay / 2)
