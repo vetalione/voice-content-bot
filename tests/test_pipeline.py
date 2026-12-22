@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from app.agents.channel_teaser import ChannelTeaserAgent
-from app.agents.content_miner import ContentMinerAgent
-from app.agents.reels_editor import ReelsEditorAgent
-from app.agents.threads_editor import ThreadsEditorAgent
+from app.agents.draft_writers import ReelsWriter, ThreadsWriter
+from app.agents.recording_editor import RecordingEditor
 from app.config import Settings
 from app.models.media import SourceMode
 from app.models.transcript import TranscriptSegment
@@ -17,9 +15,9 @@ from app.services.processor import RecordingProcessor
 from app.services.prompts import PromptLibrary
 from tests.conftest import (
     FakeAudioProcessor,
+    FakeClaude,
     FakeDelivery,
     FakeDownloader,
-    FakeLLM,
     FakeTranscriber,
     make_job_request,
 )
@@ -27,12 +25,12 @@ from tests.conftest import (
 
 def build_pipeline(
     settings: Settings,
-    llm: FakeLLM | None = None,
+    claude: FakeClaude | None = None,
     transcriber: FakeTranscriber | None = None,
     delivery: FakeDelivery | None = None,
     audio: FakeAudioProcessor | None = None,
 ):
-    llm = llm or FakeLLM()
+    claude = claude or FakeClaude()
     delivery = delivery or FakeDelivery()
     prompts = PromptLibrary(settings.prompts_dir)
     pipeline = ContentPipeline(
@@ -40,13 +38,12 @@ def build_pipeline(
         downloader=FakeDownloader(),
         audio=audio or FakeAudioProcessor(),  # type: ignore[arg-type]
         transcriber=transcriber or FakeTranscriber(),
-        miner=ContentMinerAgent(llm, prompts, settings),  # type: ignore[arg-type]
-        teaser_agent=ChannelTeaserAgent(llm, prompts, settings),  # type: ignore[arg-type]
-        threads_agent=ThreadsEditorAgent(llm, prompts, settings),  # type: ignore[arg-type]
-        reels_agent=ReelsEditorAgent(llm, prompts, settings),  # type: ignore[arg-type]
+        editor=RecordingEditor(claude, prompts, settings),  # type: ignore[arg-type]
+        threads_writer=ThreadsWriter(claude, prompts, settings),  # type: ignore[arg-type]
+        reels_writer=ReelsWriter(claude, prompts, settings),  # type: ignore[arg-type]
         delivery=delivery,  # type: ignore[arg-type]
     )
-    return pipeline, llm, delivery
+    return pipeline, claude, delivery
 
 
 async def test_channel_job_publishes_a_teaser_and_reports_privately(settings):
@@ -76,21 +73,39 @@ async def test_private_job_never_publishes_to_the_channel(settings):
     assert result.teaser is not None, "teaser is generated for inspection only"
 
 
-async def test_candidate_timecodes_come_from_the_referenced_atom(settings):
+async def test_draft_timecodes_point_at_the_source_passage(settings):
     """A draft must link back to where it was actually said in the recording."""
     pipeline, _, _ = build_pipeline(settings)
     result = await pipeline.run(make_job_request(SourceMode.PRIVATE))
 
-    by_id = {atom.id: atom for atom in result.atoms}
-    for candidate in [*result.threads, *result.reels]:
-        atom = by_id[candidate.atom_id]
-        assert candidate.start_seconds == atom.start_seconds
-        assert candidate.end_seconds == atom.end_seconds
-
-    # The AI prediction atom (30-90s) is the one Threads used.
     assert result.threads[0].timecode == "00:30–01:30"
-    # The airport story (0-30s) is the one Reels used.
     assert result.reels[0].timecode == "00:00–00:30"
+
+
+async def test_teaser_is_public_before_the_drafts_are_written(settings):
+    """Subscribers never wait for private drafts, and a failed draft cannot undo it."""
+    delivery = FakeDelivery()
+
+    class SlowDrafts(FakeClaude):
+        async def text(self, **kwargs):
+            assert delivery.published, "the teaser goes out first"
+            raise RuntimeError("Claude is down")
+
+    pipeline, _, _ = build_pipeline(settings, claude=SlowDrafts(), delivery=delivery)
+    result = await pipeline.run(make_job_request(SourceMode.CHANNEL))
+
+    assert result.metadata.published is True
+    assert result.threads == [] and result.reels == []
+    assert len(result.warnings) == 2, "each lost draft is reported"
+
+
+async def test_public_teaser_never_contains_private_drafts(settings):
+    claude = FakeClaude(drafts={"threads_editor": "СЕКРЕТНЫЙ ЧЕРНОВИК"})
+    pipeline, _, delivery = build_pipeline(settings, claude=claude)
+    result = await pipeline.run(make_job_request(SourceMode.CHANNEL))
+
+    assert result.threads[0].text == "СЕКРЕТНЫЙ ЧЕРНОВИК"
+    assert all("СЕКРЕТНЫЙ" not in body for body, _ in delivery.channel_posts)
 
 
 async def test_owner_report_contains_metadata_threads_and_reels(settings):
@@ -151,7 +166,7 @@ async def test_empty_transcript_raises_instead_of_publishing_nonsense(settings):
     assert delivery.channel_posts == []
 
 
-async def test_multi_chunk_recording_offsets_atom_timestamps(settings):
+async def test_multi_chunk_recording_offsets_timestamps(settings):
     audio = FakeAudioProcessor(duration=2400.0, chunks=2)
     transcriber = FakeTranscriber()
     pipeline, _, _ = build_pipeline(settings, transcriber=transcriber, audio=audio)
@@ -172,12 +187,3 @@ async def test_temp_workspace_is_cleaned_up(settings):
 
     leftovers = list(settings.work_dir.glob("*")) if settings.work_dir.exists() else []
     assert leftovers == [], f"scratch files left behind: {leftovers}"
-
-
-async def test_low_confidence_atoms_produce_a_warning(settings):
-    llm = FakeLLM()
-    settings = settings.model_copy(update={"min_atom_confidence": 0.99})
-    pipeline, _, _ = build_pipeline(settings, llm=llm)
-
-    result = await pipeline.run(make_job_request(SourceMode.PRIVATE))
-    assert result.warnings

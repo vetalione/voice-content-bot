@@ -1,10 +1,18 @@
-"""Chunk planning arithmetic (no ffmpeg execution)."""
+"""Chunk planning arithmetic and splitting of real audio files."""
 
 from __future__ import annotations
 
 from itertools import pairwise
+from pathlib import Path
 
-from app.services.audio import MIN_CHUNK_SECONDS, AudioProcessor, resolve_ffmpeg
+import pytest
+
+from app.services.audio import (
+    MIN_CHUNK_SECONDS,
+    AudioProcessingError,
+    AudioProcessor,
+    resolve_ffmpeg,
+)
 
 
 def test_chunk_plan_covers_the_whole_recording(settings):
@@ -73,3 +81,65 @@ def test_ffmpeg_resolution_prefers_the_explicit_override():
 def test_ffmpeg_is_resolvable_in_this_environment():
     """PATH or the bundled imageio-ffmpeg binary must provide ffmpeg."""
     assert resolve_ffmpeg("") is not None
+
+
+# ------------------------------------------------------- real ffmpeg, real files ---
+@pytest.fixture
+def small_scale(settings):
+    """The production limits divided by 60: 25 s stands for 25 minutes."""
+    return settings.model_copy(
+        update={
+            "max_stt_request_minutes": 25 / 60,
+            "audio_chunk_minutes": 16 / 60,
+            "audio_chunk_overlap_seconds": 2.0,
+        }
+    )
+
+
+async def _voice(processor: AudioProcessor, path: Path, seconds: int) -> Path:
+    """A Telegram-like mono opus voice note."""
+    tone = f"sine=frequency=220:sample_rate=48000:duration={seconds}"
+    code, output = await processor._run(
+        ["-f", "lavfi", "-i", tone, "-ac", "1", "-c:a", "libopus", "-b:a", "24k", str(path)]
+    )
+    assert code == 0, output[-400:]
+    return path
+
+
+async def test_ordinary_voice_note_is_uploaded_untouched(small_scale, tmp_path):
+    processor = AudioProcessor(small_scale)
+    source = await _voice(processor, tmp_path / "voice.oga", seconds=20)
+    prepared = await processor.prepare(source, tmp_path)
+    assert [chunk.path for chunk in prepared.chunks] == [source]
+    assert prepared.transcoded is False
+
+
+async def test_long_voice_note_is_split_without_reencoding(small_scale, tmp_path):
+    processor = AudioProcessor(small_scale)
+    source = await _voice(processor, tmp_path / "voice.oga", seconds=40)
+    prepared = await processor.prepare(source, tmp_path)
+
+    assert prepared.split and not prepared.transcoded
+    assert [chunk.offset_seconds for chunk in prepared.chunks] == [0, 14, 28]
+    assert {chunk.path.suffix for chunk in prepared.chunks} == {".oga"}
+    for chunk in prepared.chunks:
+        assert await processor.probe_duration(chunk.path) == pytest.approx(chunk.duration, abs=0.1)
+    last = prepared.chunks[-1]
+    assert last.offset_seconds + last.duration == pytest.approx(40, abs=0.1)
+
+
+async def test_split_falls_back_to_reencoding(small_scale, tmp_path, monkeypatch):
+    processor = AudioProcessor(small_scale)
+    source = await _voice(processor, tmp_path / "voice.oga", seconds=40)
+    cut = AudioProcessor.extract_chunk
+
+    async def no_copy(self, *args, copy=False):
+        if copy:
+            raise AudioProcessingError("container does not allow stream copy")
+        return await cut(self, *args)
+
+    monkeypatch.setattr(AudioProcessor, "extract_chunk", no_copy)
+    prepared = await processor.prepare(source, tmp_path)
+    assert prepared.split and prepared.transcoded
+    assert {chunk.path.suffix for chunk in prepared.chunks} == {".mp3"}
+    assert len(prepared.chunks) == 3

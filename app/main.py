@@ -93,15 +93,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "event_loop": type(asyncio.get_running_loop()).__module__,
                 "unix_time": time.time(),
             },
-            "tpm_diagnostics": {
-                model: limiter.diagnostics() for model, limiter in container.groq._tpm.items()
-            }
-            if container
-            else {},
             "status": "ok" if container is not None else "degraded",
-            "text_provider_health": getattr(container.text, "health", {"status": "legacy"})
-            if container
-            else None,
+            "claude_model": settings.anthropic_model,
             "checkpoint_backend": settings.checkpoint_backend,
             "configured": not settings.missing_required(),
             "missing_env": settings.missing_required(),

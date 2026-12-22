@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -75,79 +75,50 @@ class Settings(BaseSettings):
         description="Public https base url of the service, used by the webhook script.",
     )
 
-    transcription_provider: Literal["groq"] = "groq"
-    text_provider: Literal["openrouter", "groq"] = "openrouter"
-    openrouter_api_key: str = ""
-    openrouter_model: str = "openrouter/free"
-    openrouter_allow_paid: bool = False
-    openrouter_reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] = "none"
-    openrouter_timeout_seconds: float = Field(default=120, gt=0)
-    openrouter_max_retries: int = Field(default=2, ge=0, le=3)
-    openrouter_max_requests_per_recording: int = Field(default=60, ge=1, le=100)
-    # Optional single ceiling. None delegates completion sizing to the provider.
-    # Legacy per-stage fields below remain accepted but do not constrain OpenRouter.
-    openrouter_max_output_tokens: int | None = Field(default=None, gt=0)
-    text_max_input_tokens: int = Field(default=12000, ge=1000)
-    text_extraction_max_tokens: int = Field(default=3000, gt=0)
-    text_teaser_max_tokens: int = Field(default=1800, gt=0)
-    text_threads_max_tokens: int = Field(default=5000, gt=0)
-    text_reels_max_tokens: int = Field(default=6000, gt=0)
+    # -------------------------------------------------- Claude (all text work)
+    anthropic_api_key: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices(
+            "ANTHROPIC_API_KEY", "ANTHROPIC_KEY", "CLAUDE_API_KEY", "anthropic_api_key"
+        ),
+        description="Claude Console API key (sk-ant-api...).",
+    )
+    anthropic_model: str = Field(
+        default="claude-opus-5-6",
+        description="Model for new recordings until the owner picks one in /settings.",
+    )
+    # Reading the whole recording needs more thought than writing one short draft.
+    anthropic_analysis_effort: Literal["low", "medium", "high"] = "medium"
+    anthropic_writing_effort: Literal["low", "medium", "high"] = "low"
+    anthropic_timeout_seconds: float = Field(default=300.0, gt=0)
+    anthropic_max_retries: int = Field(default=4, ge=0, le=10)
+    anthropic_concurrency: int = Field(
+        default=4, ge=1, le=10, description="Parallel Claude requests per recording."
+    )
 
-    # Semantic editor. Model IDs deliberately have no application defaults.
-    semantic_pipeline_enabled: bool = True
-    openrouter_primary_model: str = ""
-    openrouter_primary_fallback_model: str = ""
-    openrouter_escalation_model: str = ""
-    openrouter_allow_escalation: bool = False
-    quality_auditor: Literal["none", "kimi_k3", "claude", "auto"] = "auto"
-    writing_provider: Literal["primary", "escalation", "claude"] = "primary"
-    force_quality_audit: bool = False
-    extraction_window_minutes: float = Field(default=12, gt=0)
-    extraction_overlap_minutes: float = Field(default=2, ge=0)
-    target_atom_limit: int = Field(default=10, ge=1)
-    overflow_max_passes: int = Field(default=2, ge=1, le=5)
-    semantic_max_input_tokens: int = Field(default=90000, ge=4000)
-    semantic_max_output_tokens: int = Field(default=8000, ge=1000)
-    semantic_reasoning_effort: Literal["none", "low", "medium", "high"] = "medium"
-    writing_reasoning_effort: Literal["none", "low", "medium", "high"] = "low"
-    escalate_if_duration_minutes: float = Field(default=30, gt=0)
-    coverage_confidence_threshold: float = Field(default=0.7, ge=0, le=1)
-    claude_enabled: bool = False
-    claude_model: str = ""
-    claude_code_oauth_token: str = Field(default="", repr=False)
-    claude_timeout_seconds: float = Field(default=300, gt=0)
-    claude_max_budget_usd: float = Field(default=0.5, gt=0)
+    # ------------------------------------------------------------- Checkpoints
     checkpoint_backend: Literal["none", "sqlite", "supabase"] = "sqlite"
     checkpoint_sqlite_path: Path = Path("/tmp/voice-content-bot/checkpoints.sqlite3")
     supabase_url: str = ""
     supabase_service_role_key: str = Field(default="", repr=False)
-    monthly_llm_budget_usd: float = Field(default=15, gt=0)
-    soft_budget_warning_usd: float = Field(default=10, ge=0)
-    stop_on_budget_exceeded: bool = False
 
     # -------------------------------------------------------------------- Groq
     groq_api_key: str = Field(default="")
     groq_base_url: str = Field(default="https://api.groq.com/openai/v1")
     groq_whisper_model: str = Field(default="whisper-large-v3")
-    groq_llm_model: str = Field(default="openai/gpt-oss-120b")
-    groq_llm_temperature: float = Field(default=0.6, ge=0.0, le=2.0)
-    groq_extraction_max_tokens: int = Field(default=1500, ge=700, le=1600)
-    groq_mining_max_tokens: int = Field(default=1200, gt=0)
-    groq_teaser_max_tokens: int = Field(default=400, gt=0)
-    groq_threads_max_tokens: int = Field(default=1200, gt=0)
-    groq_reels_max_tokens: int = Field(default=1600, gt=0)
-    groq_tpm_limit: int = Field(default=8000, gt=0)
-    threads_batch_size: int = Field(default=2, ge=1, le=3)
-    reels_batch_size: int = Field(default=2, ge=1, le=3)
-    groq_llm_max_tokens: int = Field(default=1200, gt=0)
+    groq_whisper_fallback_model: str = Field(
+        default="whisper-large-v3-turbo",
+        description=(
+            "Used for a chunk when the main model is rate limited for longer than "
+            "GROQ_FALLBACK_AFTER_SECONDS. Empty string disables it."
+        ),
+    )
+    groq_fallback_after_seconds: float = Field(default=30.0, ge=0.0)
     groq_timeout_seconds: float = Field(default=600.0, gt=0)
     groq_max_retries: int = Field(default=3, ge=0, le=10)
     groq_retry_base_delay: float = Field(default=5.0, ge=0.0)
     groq_retry_max_delay: float = Field(default=120.0, ge=0.0)
-    groq_use_json_schema: bool = Field(
-        default=True,
-        description="Enable strict schemas for other models; GPT-OSS 120B always uses strict schemas.",
-    )
     transcript_language: str = Field(
         default="ru",
         description="Language hint for Groq STT. Empty string means auto-detect.",
@@ -155,6 +126,14 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------- Audio
     max_stt_upload_mb: float = Field(default=24.0, gt=0)
+    max_stt_request_minutes: float = Field(
+        default=25.0,
+        gt=0,
+        description=(
+            "Longer recordings are split. Groq counts audio seconds per hour, so one "
+            "huge request can exceed the hourly allowance and never succeed."
+        ),
+    )
     audio_chunk_minutes: float = Field(default=10.0, gt=0)
     audio_chunk_overlap_seconds: float = Field(default=5.0, ge=0)
     audio_target_codec: str = Field(default="libmp3lame")
@@ -172,15 +151,8 @@ class Settings(BaseSettings):
     telegram_max_download_mb: float = Field(default=20.0, gt=0)
 
     # ----------------------------------------------------------------- Content
-    miner_window_minutes: float = Field(
-        default=12.0,
-        gt=0,
-        description="Transcript is mined window by window so long audio stays deep.",
-    )
-    miner_window_overlap_minutes: float = Field(default=0.5, ge=0)
     max_threads_candidates: int = Field(default=4, ge=1, le=5)
     max_reels_candidates: int = Field(default=4, ge=1, le=5)
-    min_atom_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     teaser_include_timestamps: bool = Field(default=True)
     teaser_reply_to_source: bool = Field(default=True)
 
@@ -202,13 +174,10 @@ class Settings(BaseSettings):
         description="When true, the public teaser is reported but never published.",
     )
 
-    @model_validator(mode="after")
-    def _semantic_windows(self):
-        if self.extraction_overlap_minutes >= self.extraction_window_minutes:
-            raise ValueError(
-                "EXTRACTION_OVERLAP_MINUTES must be smaller than EXTRACTION_WINDOW_MINUTES"
-            )
-        return self
+    @field_validator("anthropic_api_key")
+    @classmethod
+    def _strip_key(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("log_level")
     @classmethod
@@ -237,6 +206,10 @@ class Settings(BaseSettings):
         return int(self.telegram_max_download_mb * 1024 * 1024)
 
     @property
+    def max_stt_request_seconds(self) -> float:
+        return self.max_stt_request_minutes * 60.0
+
+    @property
     def audio_chunk_seconds(self) -> float:
         return self.audio_chunk_minutes * 60.0
 
@@ -257,26 +230,15 @@ class Settings(BaseSettings):
             missing.append("BOT_TOKEN")
         if not self.groq_api_key or _is_placeholder(self.groq_api_key):
             missing.append("GROQ_API_KEY")
-        if self.text_provider == "openrouter" and (
-            not self.openrouter_api_key or _is_placeholder(self.openrouter_api_key)
-        ):
-            missing.append("OPENROUTER_API_KEY")
-        if (
-            self.semantic_pipeline_enabled
-            and self.text_provider == "openrouter"
-            and not self.openrouter_primary_model
-        ):
-            missing.append("OPENROUTER_PRIMARY_MODEL")
+        key = self.anthropic_api_key
+        # A Claude subscription token (sk-ant-oat...) is not an API key.
+        if not key or _is_placeholder(key) or key.startswith("sk-ant-oat"):
+            missing.append("ANTHROPIC_API_KEY")
         if self.checkpoint_backend == "supabase":
             if not self.supabase_url:
                 missing.append("SUPABASE_URL")
             if not self.supabase_service_role_key:
                 missing.append("SUPABASE_SERVICE_ROLE_KEY")
-        if self.claude_enabled:
-            if not self.claude_model:
-                missing.append("CLAUDE_MODEL")
-            if not self.claude_code_oauth_token:
-                missing.append("CLAUDE_CODE_OAUTH_TOKEN")
         if not self.owner_telegram_id:
             missing.append("OWNER_TELEGRAM_ID")
         if not self.allowed_channel_id:

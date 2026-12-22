@@ -1,12 +1,11 @@
 """Shared fixtures and offline fakes.
 
 No test in this suite performs a network call: the Telegram Bot session, the
-Groq client, the file downloader and ffmpeg are all replaced with fakes.
+Groq client, Claude, the file downloader and ffmpeg are all replaced with fakes.
 """
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +17,12 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.types import Message, Update
 
+from app.agents.recording_editor import (
+    ChapterMark,
+    IdeaMark,
+    Passage,
+    RecordingAnalysis,
+)
 from app.config import Settings
 from app.models.media import JobRequest, MediaKind, MediaRef, SourceMode
 from app.models.transcript import ChunkTranscript, Transcript, TranscriptSegment
@@ -37,14 +42,13 @@ STRANGER_ID = 999999
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
-        text_provider="groq",
-        semantic_pipeline_enabled=False,
         checkpoint_backend="none",
         bot_token=FAKE_TOKEN,
         allowed_channel_id=CHANNEL_ID,
         owner_telegram_id=OWNER_ID,
         allowed_user_ids=f"{ALLOWED_USER_ID}",
         groq_api_key="test-key",
+        anthropic_api_key="sk-ant-api-test",
         work_dir=tmp_path / "work",
         prompts_dir=Path(__file__).resolve().parent.parent / "prompts",
         log_level="WARNING",
@@ -183,135 +187,61 @@ class FakeTranscriber:
         )
 
 
-class FakeLLM:
-    """Serves scripted JSON payloads keyed by the agent label prefix."""
+class FakeClaude:
+    """Serves a scripted analysis and scripted drafts, keyed by stage label."""
 
-    def __init__(self, responses: dict[str, dict[str, Any]] | None = None) -> None:
-        self.responses = responses or default_llm_responses()
+    model = "claude-opus-5-6"
+    cache_identity = ("claude", "fake")
+
+    def __init__(
+        self,
+        analysis: RecordingAnalysis | None = None,
+        drafts: dict[str, str | Exception] | None = None,
+    ) -> None:
+        self.analysis = analysis or default_analysis()
+        self.drafts = drafts or {}
         self.calls: list[dict[str, Any]] = []
-        self.error: Exception | None = None
 
-    async def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+    @property
+    def labels(self) -> list[str]:
+        return [call["label"] for call in self.calls]
+
+    async def structured(self, output: Any, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
-        if self.error is not None:
-            raise self.error
-        label = str(kwargs.get("label", ""))
-        if label.startswith("content_extraction"):
-            return {
-                "atoms": [
-                    {
-                        "title": a["label"],
-                        "start_seconds": a["start_seconds"],
-                        "end_seconds": a["end_seconds"],
-                        "idea": a["key_claim"],
-                        "type": "idea",
-                    }
-                    for a in self.responses["content_miner"]["atoms"]
-                ]
-            }
-        if label.startswith("content_enrichment"):
-            a = next(
-                (
-                    a
-                    for a in self.responses["content_miner"]["atoms"]
-                    if a["label"] in kwargs["user"]
-                ),
-                self.responses["content_miner"]["atoms"][0],
-            )
-            return {
-                k: a[k]
-                for k in (
-                    "categories",
-                    "business_score",
-                    "personal_score",
-                    "novelty_score",
-                    "confidence",
-                    "should_ignore",
-                    "ignore_reason",
-                )
-            }
-        for key, payload in self.responses.items():
-            if label.startswith(key):
-                return json.loads(json.dumps(payload))
-        return {}
+        return self.analysis
+
+    async def text(self, **kwargs: Any) -> str:
+        self.calls.append(kwargs)
+        stage = kwargs["label"].split("/")[0]
+        answer = self.drafts.get(kwargs["label"], self.drafts.get(stage, f"Черновик {stage}"))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
-def default_llm_responses() -> dict[str, dict[str, Any]]:
-    return {
-        "content_miner": {
-            "atoms": [
-                {
-                    "id": "a1",
-                    "label": "Почти опоздал на самолёт",
-                    "start_seconds": 0,
-                    "end_seconds": 30,
-                    "description": "Личная история про аэропорт.",
-                    "key_claim": "Почти опоздал на самолёт.",
-                    "supporting_context": "Я почти опоздал на самолёт.",
-                    "categories": ["travel_incident", "personal_story"],
-                    "business_score": 2,
-                    "personal_score": 8,
-                    "novelty_score": 6,
-                    "confidence": 0.8,
-                    "should_ignore": False,
-                    "ignore_reason": "",
-                },
-                {
-                    "id": "a2",
-                    "label": "Религиозные сообщества вокруг AI",
-                    "start_seconds": 30,
-                    "end_seconds": 90,
-                    "description": "Прогноз о том, что вокруг AI появятся квазирелигиозные сообщества.",
-                    "key_claim": "Вокруг AI сформируются почти религиозные сообщества.",
-                    "supporting_context": "Вокруг AI скоро появятся почти религиозные сообщества.",
-                    "categories": ["prediction", "culture_observation"],
-                    "business_score": 8,
-                    "personal_score": 3,
-                    "novelty_score": 9,
-                    "confidence": 0.9,
-                    "should_ignore": False,
-                    "ignore_reason": "",
-                },
-            ],
-            "notes": "",
-        },
-        "channel_teaser": {
-            "teaser": "Здесь неожиданно сошлись аэропорт и мысль про новые сообщества вокруг AI.",
-            "timestamps": [],
-            "reasoning": "Столкновение бытового и большого прогноза.",
-        },
-        "threads_editor": {
-            "candidates": [
-                {
-                    "atom_id": "a2",
-                    "angle": "Религии вокруг AI",
-                    "why_it_works": "Сильный неочевидный прогноз.",
-                    "readiness_score": 8,
-                    "draft": "Вокруг AI начнут собираться сообщества, которые ведут себя как религии.",
-                }
-            ],
-            "rejected": ["a1 — личная история без профессионального вывода"],
-        },
-        "reels_editor": {
-            "candidates": [
-                {
-                    "atom_id": "a1",
-                    "concept": "Аэропорт",
-                    "why_it_works": "Есть сцена и напряжение.",
-                    "score": 7,
-                    "target_duration_seconds": 45,
-                    "hook": "Я стоял у гейта, который уже закрывали.",
-                    "setup": "Рейс был последним в тот день.",
-                    "development": "Очередь не двигалась.",
-                    "payoff": "Успел за минуту до закрытия.",
-                    "ending": "С тех пор выезжаю на час раньше.",
-                    "on_screen_text": ["минус одна минута"],
-                    "script": "Я стоял у гейта, который уже закрывали. И успел.",
-                }
-            ],
-            "rejected": [],
-        },
-    }
+def default_analysis() -> RecordingAnalysis:
+    """Matches the two segments of :class:`FakeTranscriber`."""
+    return RecordingAnalysis(
+        chapters=[
+            ChapterMark(start_line=1, title="Почти опоздал на самолёт"),
+            ChapterMark(start_line=2, title="Религии вокруг AI"),
+        ],
+        ideas=[
+            IdeaMark(
+                title="Религии вокруг AI",
+                claim="Вокруг AI сформируются почти религиозные сообщества.",
+                passages=[Passage(start_line=2, end_line=2)],
+                format="threads",
+            ),
+            IdeaMark(
+                title="Гейт закрывался",
+                claim="Почти опоздал на самолёт.",
+                passages=[Passage(start_line=1, end_line=1)],
+                format="reels",
+            ),
+        ],
+        teaser="Здесь неожиданно сошлись аэропорт и мысль про новые сообщества вокруг AI.",
+    )
 
 
 # ------------------------------------------------------------------ builders ---
@@ -509,19 +439,14 @@ def transcript() -> Transcript:
     )
 
 
-@pytest.fixture(autouse=True)
-def virtual_tpm_clock(monkeypatch):
-    """Admission tests and the full suite never spend real minutes sleeping."""
-    from app.services.tpm import RollingTPM
-
-    original = RollingTPM.__init__
-    now = [0.0]
-
-    async def sleep(delay):
-        now[0] += delay
-
-    def init(self, limit, *, clock=None, sleep=None):
-        original(self, limit, clock=clock or (lambda: now[0]), sleep=sleep or virtual_sleep)
-
-    virtual_sleep = sleep
-    monkeypatch.setattr(RollingTPM, "__init__", init)
+@pytest.fixture
+def half_hour_transcript() -> Transcript:
+    """30 minutes in 6-second segments, like Whisper returns them."""
+    return Transcript(
+        segments=[
+            TranscriptSegment(start=i * 6.0, end=(i + 1) * 6.0, text=f"Фраза номер {i + 1}.")
+            for i in range(300)
+        ],
+        language="ru",
+        duration=1800.0,
+    )

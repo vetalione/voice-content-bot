@@ -15,6 +15,7 @@ from aiogram.types import Message
 
 from app.config import Settings
 from app.models.media import JobRequest, MediaRef, SourceMode
+from app.services.claude_models import title_of
 from app.services.dedupe import DedupeStore
 from app.services.jobs import JobRunner, QueueFullError
 from app.services.processor import RecordingProcessor
@@ -30,11 +31,11 @@ from app.utils.timecode import format_timecode
 logger = logging.getLogger(__name__)
 
 HELP_TEXT = (
-    "Пришли или перешли сюда голосовое / аудио — я расшифрую его, найду "
-    "контент-атомы и верну черновики для Threads и Reels.\n\n"
+    "Пришли или перешли сюда голосовое / аудио — я расшифрую его, разберу по темам "
+    "и верну тизер с тайм-кодами и черновики для Threads и Reels.\n\n"
     "В личке я ничего не публикую в канал: это тестовый и архивный режим.\n"
     "Новые голосовые в канале обрабатываются автоматически.\n\n"
-    "/status — очередь и настройки\n/settings — выбор модели (для владельца)"
+    "/status — очередь и настройки\n/settings — выбор модели Claude (для владельца)"
 )
 
 
@@ -85,10 +86,9 @@ class JobSubmitter:
         async def run() -> None:
             if selected is not None and self._process_selected is not None:
                 logger.info(
-                    "Recording model snapshot job=%s model=%s allow_paid=%s",
+                    "Recording model snapshot job=%s model=%s",
                     request.dedupe_key,
-                    selected.openrouter_primary_model,
-                    selected.openrouter_allow_paid,
+                    selected.anthropic_model,
                 )
                 await self._process_selected(request, selected)
             else:
@@ -170,15 +170,8 @@ def build_router(
     async def on_private_status(message: Message) -> None:
         stats = runner.stats
         try:
-            model = (
-                await preferences.description()
-                if preferences
-                else (
-                    f"Groq: {settings.groq_llm_model}"
-                    if settings.text_provider == "groq"
-                    else f"OpenRouter: {settings.openrouter_primary_model or settings.openrouter_model}"
-                )
-            )
+            current = await preferences.current() if preferences else settings.anthropic_model
+            model = title_of(current)
         except Exception:
             model = "Настройки недоступны — проверь /settings и подключение к базе"
         await message.answer(
@@ -189,7 +182,7 @@ def build_router(
                     f"Готово: {stats.completed} · Ошибок: {stats.failed}",
                     f"Канал: {settings.allowed_channel_id}",
                     f"STT: {settings.groq_whisper_model}",
-                    f"LLM для новых записей: {model}",
+                    f"Модель для новых записей: {model}",
                     f"Лимит загрузки: {settings.max_stt_upload_mb:.0f} МБ · "
                     f"чанк {settings.audio_chunk_minutes:.0f} мин",
                     f"Полный транскрипт: {'вкл' if settings.enable_full_transcript else 'выкл'}",
@@ -216,7 +209,7 @@ def build_router(
                 "Принял"
                 + (" (форвард)" if request.forwarded else "")
                 + f", длительность {format_timecode(media.duration_seconds or 0)}.\n"
-                "Расшифровываю и разбираю на атомы — пришлю отчёт, когда закончу. "
+                "Расшифровываю и разбираю по темам — пришлю отчёт, когда закончу. "
                 "В канал ничего не уйдёт."
             )
         else:

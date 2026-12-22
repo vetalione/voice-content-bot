@@ -1,26 +1,24 @@
 """The shared processing pipeline.
 
-Channel mode and private mode run the *same* code path — download, prepare,
-transcribe, merge, mine, then the three editors. The only difference is a single
-guard: :attr:`JobRequest.may_publish`. That is what makes the private mode a
-real test of production behaviour rather than a parallel implementation.
+Channel mode and private mode run the *same* code path: download, prepare,
+transcribe, read the whole transcript, publish the teaser, write the private
+drafts. The only difference is a single guard: :attr:`JobRequest.may_publish`.
+That is what makes the private mode a real test of production behaviour rather
+than a parallel implementation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from pathlib import Path
 
-from app.agents.channel_teaser import ChannelTeaserAgent
-from app.agents.content_miner import ContentMinerAgent
-from app.agents.reels_editor import ReelsEditorAgent
-from app.agents.semantic_miner import editorial_atoms
-from app.agents.threads_editor import ThreadsEditorAgent
+from app.agents.draft_writers import ReelsWriter, ThreadsWriter
+from app.agents.recording_editor import RecordingEditor
 from app.config import Settings
 from app.models.content import PipelineResult
 from app.models.media import JobRequest, RecordingMetadata
-from app.models.semantic import SemanticResult
 from app.models.transcript import ChunkTranscript, Transcript
 from app.services.audio import AudioProcessor
 from app.services.checkpoints import (
@@ -32,7 +30,7 @@ from app.services.checkpoints import (
 )
 from app.services.transcript_merge import merge_chunk_transcripts
 from app.services.transcription import Transcriber
-from app.services.usage import recording_usage, restore_usage
+from app.services.usage import recording_usage
 from app.telegram.delivery import DeliveryGateway
 from app.telegram.downloader import FileDownloader
 from app.utils.tempfiles import workspace
@@ -53,10 +51,9 @@ class ContentPipeline:
         downloader: FileDownloader,
         audio: AudioProcessor,
         transcriber: Transcriber,
-        miner: ContentMinerAgent,
-        teaser_agent: ChannelTeaserAgent,
-        threads_agent: ThreadsEditorAgent,
-        reels_agent: ReelsEditorAgent,
+        editor: RecordingEditor,
+        threads_writer: ThreadsWriter,
+        reels_writer: ReelsWriter,
         delivery: DeliveryGateway,
         checkpoint_store=None,
     ) -> None:
@@ -64,10 +61,9 @@ class ContentPipeline:
         self._downloader = downloader
         self._audio = audio
         self._transcriber = transcriber
-        self._miner = miner
-        self._teaser_agent = teaser_agent
-        self._threads_agent = threads_agent
-        self._reels_agent = reels_agent
+        self._editor = editor
+        self._threads_writer = threads_writer
+        self._reels_writer = reels_writer
         self._delivery = delivery
         self.checkpoints = checkpoint_store or build_store(settings)
 
@@ -123,76 +119,44 @@ class ContentPipeline:
         return transcript, prepared.chunk_count
 
     async def analyse(
-        self, request: JobRequest, transcript: Transcript, chunks: int, started: float
+        self, request: JobRequest, transcript: Transcript, chunks: int
     ) -> PipelineResult:
-        """Mine atoms and run the three editors."""
-        settings = self._settings
-        atom_set = await self._miner.mine(transcript)
-        semantic = atom_set if isinstance(atom_set, SemanticResult) else None
-        usable = (
-            editorial_atoms(semantic, transcript)
-            if semantic is not None
-            else atom_set.usable(settings.min_atom_confidence)
-        )
-        logger.info(
-            "Atoms: %s total, %s usable (min confidence %.2f)",
-            len(atom_set.atoms),
-            len(usable),
-            settings.min_atom_confidence,
-        )
-
-        warnings: list[str] = list(semantic.warnings) if semantic else []
-        if not usable and semantic is None:
-            warnings.append(
-                "Ни один контент-атом не прошёл порог уверенности — "
-                "тизер и черновики построены на всём, что нашлось."
-            )
-            usable = [atom for atom in atom_set.atoms if not atom.should_ignore]
-
-        teaser = None
-        if usable:
-            teaser = await self._teaser_agent.write(transcript, usable)
-
-        threads_batch = await self._threads_agent.edit(usable)
-        reels_batch = await self._reels_agent.edit(usable)
-
-        metadata = RecordingMetadata(
-            mode=request.mode,
-            source_chat_id=request.chat_id,
-            source_message_id=request.message_id,
-            chat_title=request.chat_title,
-            posted_at=request.posted_at,
-            duration_seconds=transcript.duration,
-            detected_language=transcript.language,
-            transcript_chars=len(transcript.text),
-            transcript_words=transcript.word_count,
-            chunks=chunks,
-            atoms_found=len(atom_set.atoms),
-            atoms_used=len(usable),
-            forwarded=request.forwarded,
-            kind=request.media.kind.value,
-            processing_seconds=time.monotonic() - started,
-        )
+        """Read the whole recording once: teaser, timecodes and ideas."""
+        brief = await self._editor.read(transcript)
         return PipelineResult(
-            metadata=metadata,
-            atoms=usable,
-            semantic=semantic,
-            teaser=teaser,
-            threads=threads_batch.best(settings.max_threads_candidates),
-            reels=reels_batch.best(settings.max_reels_candidates),
-            warnings=warnings,
+            metadata=RecordingMetadata(
+                mode=request.mode,
+                source_chat_id=request.chat_id,
+                source_message_id=request.message_id,
+                chat_title=request.chat_title,
+                posted_at=request.posted_at,
+                duration_seconds=transcript.duration,
+                detected_language=transcript.language,
+                transcript_chars=len(transcript.text),
+                transcript_words=transcript.word_count,
+                chunks=chunks,
+                forwarded=request.forwarded,
+                kind=request.media.kind.value,
+            ),
+            teaser=brief.teaser,
+            ideas=brief.ideas,
+            warnings=list(brief.warnings),
             transcript_text=transcript.text,
         )
+
+    async def write_drafts(self, result: PipelineResult) -> None:
+        """Threads posts and Reels scripts, all in parallel."""
+        threads, reels = await asyncio.gather(
+            self._threads_writer.write(result.ideas), self._reels_writer.write(result.ideas)
+        )
+        result.threads, result.reels = threads.drafts, reels.drafts
+        result.warnings += [*threads.warnings, *reels.warnings]
 
     async def publish(self, request: JobRequest, result: PipelineResult) -> None:
         """Publish the teaser — channel mode only, enforced here."""
         if not request.may_publish:
             logger.info("Private mode: skipping channel publication by design")
             return
-        if result.teaser is None:
-            result.warnings.append("Тизер не сгенерирован, публикация пропущена.")
-            return
-
         body = result.teaser.render(include_timestamps=self._settings.teaser_include_timestamps)
         message_id = await self._delivery.publish_to_channel(
             body, reply_to_message_id=request.message_id
@@ -205,11 +169,7 @@ class ContentPipeline:
     # -------------------------------------------------------------------- entry
     async def run(self, request: JobRequest) -> PipelineResult:
         job = recording_id(request)
-        with (
-            checkpoint_scope(self.checkpoints, job),
-            recording_usage(request.media.duration_seconds or 0, job) as usage,
-        ):
-            await restore_usage(self.checkpoints, job, usage)
+        with checkpoint_scope(self.checkpoints, job), recording_usage() as usage:
             await self.checkpoints.put(job, "request", request.model_dump(mode="json"))
             await self.checkpoints.put(job, "status", {"status": "running"})
             try:
@@ -219,11 +179,8 @@ class ContentPipeline:
                     job, "status", {"status": "interrupted", "error_type": type(error).__name__}
                 )
                 raise
+            result.usage = usage
             await self.checkpoints.put(job, "status", {"status": "complete"})
-            result.recording_id = job
-            result.usage_diagnostics = await self.checkpoints.get(job, "usage") or {
-                "events": usage.events
-            }
             await self.checkpoints.put(job, "latest_result", result.model_dump(mode="json"))
             return result
 
@@ -265,19 +222,22 @@ class ContentPipeline:
                         "chunks": chunks,
                     },
                 )
-            result = await self.analyse(request, transcript, chunks, started)
-            await self.checkpoints.put(job, "analysis", result.model_dump(mode="json"))
-            published = await self.checkpoints.get(job, "published:" + request.dedupe_key)
-            if published:
-                result.metadata.published = True
-                result.metadata.published_message_id = published["message_id"]
-            else:
-                await self.publish(request, result)
-                if result.metadata.published:
-                    await self.checkpoints.put(
-                        job,
-                        "published:" + request.dedupe_key,
-                        {"message_id": result.metadata.published_message_id},
-                    )
+            result = await self.analyse(request, transcript, chunks)
+            # Subscribers get the teaser first; the private drafts can take longer.
+            await self._publish_once(job, request, result)
+            await self.write_drafts(result)
         result.metadata.processing_seconds = time.monotonic() - started
         return result
+
+    async def _publish_once(self, job: str, request: JobRequest, result: PipelineResult) -> None:
+        marker = "published:" + request.dedupe_key
+        published = await self.checkpoints.get(job, marker)
+        if published:
+            result.metadata.published = True
+            result.metadata.published_message_id = published["message_id"]
+            return
+        await self.publish(request, result)
+        if result.metadata.published:
+            await self.checkpoints.put(
+                job, marker, {"message_id": result.metadata.published_message_id}
+            )

@@ -8,8 +8,10 @@ transcript goes out as a separate .txt document only when
 
 from __future__ import annotations
 
-from app.models.content import PipelineResult, ReelsCandidate, ThreadsCandidate
+from app.models.content import Draft, PipelineResult
 from app.models.media import RecordingMetadata, SourceMode
+from app.services.claude_models import title_of
+from app.services.usage import RecordingUsage
 from app.telegram.formatting import escape
 from app.utils.timecode import format_timecode
 
@@ -37,7 +39,6 @@ def render_metadata(meta: RecordingMetadata) -> str:
     )
     if meta.detected_language:
         lines.append(f"Язык: {escape(meta.detected_language)}")
-    lines.append(f"Атомы: найдено {meta.atoms_found}, использовано {meta.atoms_used}")
     if meta.mode is SourceMode.CHANNEL:
         if meta.published:
             lines.append(f"Тизер опубликован ✅ (msg {meta.published_message_id})")
@@ -49,115 +50,61 @@ def render_metadata(meta: RecordingMetadata) -> str:
     return "\n".join(lines)
 
 
+def render_usage(usage: RecordingUsage) -> str:
+    if not usage.requests:
+        return "Claude: всё взято из сохранённых результатов, новых запросов не было"
+    models = ", ".join(title_of(model) for model in usage.models)
+    return (
+        f"Claude ({escape(models)}): запросов {usage.requests}, "
+        f"токенов {usage.input_tokens} на входе и {usage.output_tokens} на выходе, "
+        f"примерно ${usage.cost_usd:.2f}"
+    )
+
+
 def render_teaser_preview(result: PipelineResult) -> str:
-    if result.teaser is None:
-        return ""
     body = result.teaser.render(include_timestamps=True)
     header = (
         "<b>📣 Тизер для канала</b>"
         if result.metadata.mode is SourceMode.CHANNEL
         else "<b>📣 Тизер (только для проверки, не опубликован)</b>"
     )
-    chunks = [header, f"<blockquote>{escape(body)}</blockquote>"]
-    if result.teaser.reasoning:
-        chunks.append(f"<i>{escape(result.teaser.reasoning)}</i>")
-    return "\n".join(chunks)
+    return f"{header}\n<blockquote>{escape(body)}</blockquote>"
 
 
-def render_threads(candidates: list[ThreadsCandidate]) -> str:
-    if not candidates:
+def render_threads(drafts: list[Draft]) -> str:
+    if not drafts:
         return "<b>🧵 Threads</b>\nНичего не дотянуло до поста в этой записи."
-    blocks = [f"<b>🧵 Threads — {len(candidates)} кандидат(ов)</b>"]
-    for index, item in enumerate(candidates, start=1):
-        parts = [
-            f"<b>{index}. {escape(item.angle) or 'без названия'}</b>",
-            f"⏱ {item.timecode}"
-            + (
-                f"  ·  готовность {item.readiness_score:.0f}/10"
-                if item.readiness_score is not None
-                else ""
-            )
-            + (f"  ·  <code>{escape(item.atom_id)}</code>" if item.atom_id else ""),
-        ]
-        if item.why_it_works:
-            parts.append(f"<i>{escape(item.why_it_works)}</i>")
-        parts.append("")
-        parts.append(escape(item.draft))
-        blocks.append("\n".join(parts))
+    blocks = [f"<b>🧵 Threads — {len(drafts)} кандидат(ов)</b>"]
+    for index, item in enumerate(drafts, start=1):
+        blocks.append(
+            f"<b>{index}. {escape(item.title)}</b>\n⏱ {item.timecode}\n\n{escape(item.text)}"
+        )
     return "\n\n".join(blocks)
 
 
-def render_reels(candidates: list[ReelsCandidate]) -> str:
-    if not candidates:
+def render_reels(drafts: list[Draft]) -> str:
+    if not drafts:
         return "<b>🎬 Reels</b>\nНи один фрагмент не годится для Reels."
-    blocks = [f"<b>🎬 Reels — {len(candidates)} кандидат(ов)</b>"]
-    for index, item in enumerate(candidates, start=1):
-        parts = [
-            f"<b>{index}. {escape(item.concept)}</b>",
-            f"⏱ {item.timecode}"
-            + (f"  ·  {item.score:.0f}/10" if item.score is not None else "")
-            + f"  ·  ~{item.target_duration_seconds} сек"
-            + (f"  ·  <code>{escape(item.atom_id)}</code>" if item.atom_id else ""),
-        ]
-        if item.why_it_works:
-            parts.append(f"<i>{escape(item.why_it_works)}</i>")
-        beats = [
-            ("HOOK", item.hook),
-            ("SETUP", item.setup),
-            ("РАЗВИТИЕ", item.development),
-            ("ПЕЙОФФ", item.payoff),
-            ("ФИНАЛ", item.ending),
-        ]
-        for label, value in beats:
-            if value:
-                parts.append(f"<b>{label}:</b> {escape(value)}")
-        if item.on_screen_text:
-            captions = " · ".join(escape(text) for text in item.on_screen_text)
-            parts.append(f"<b>Текст на экране:</b> {captions}")
-        parts.append(f"<b>СЦЕНАРИЙ</b>\n{escape(item.script)}")
-        blocks.append("\n".join(parts))
+    blocks = [f"<b>🎬 Reels — {len(drafts)} кандидат(ов)</b>"]
+    for index, item in enumerate(drafts, start=1):
+        # Russian speech runs at about 2.4 words per second.
+        seconds = max(10, round(len(item.text.split()) / 2.4))
+        blocks.append(
+            f"<b>{index}. {escape(item.title)}</b>\n"
+            f"⏱ {item.timecode}  ·  ~{seconds} сек\n"
+            f"<b>СЦЕНАРИЙ</b>\n{escape(item.text)}"
+        )
     return "\n\n".join(blocks)
 
 
 def render_report(result: PipelineResult) -> str:
     """Full owner report, ready for :func:`split_html_message`."""
-    sections = [render_metadata(result.metadata)]
-    if result.semantic:
-        from collections import Counter
-
-        events = result.usage_diagnostics.get("events", [])
-        counts = Counter(
-            e.get("actual_model") or e.get("configured_model", "unknown") for e in events
-        )
-        costs = [
-            e["reported_cost"]
-            for e in events
-            if e.get("provider") == "openrouter" and isinstance(e.get("reported_cost"), int | float)
-        ]
-        diag = result.semantic.diagnostics
-        sections.append(
-            "<b>Семантический разбор</b>\n"
-            + f"ID: <code>{escape(result.recording_id)}</code>\n"
-            + f"Атомов: {len(result.semantic.atoms)} · аудитор: {escape(result.semantic.auditor)}\n"
-            + f"Добавлено аудитом: {result.semantic.auditor_added_atom_count} · уверенность покрытия: {diag.coverage_confidence:.2f} (оценка модели)\n"
-            + "Запросы: "
-            + escape(str(dict(counts)))
-            + "\n"
-            + (
-                "OpenRouter reported cost: $" + f"{sum(costs):.4f}"
-                if costs
-                else "OpenRouter cost: нет данных"
-            )
-            + f" · ответов с ценой: {len(costs)}"
-        )
-
-    teaser = render_teaser_preview(result)
-    if teaser:
-        sections.append(teaser)
-
-    sections.append(render_threads(result.threads))
-    sections.append(render_reels(result.reels))
-
+    sections = [
+        f"{render_metadata(result.metadata)}\n{render_usage(result.usage)}",
+        render_teaser_preview(result),
+        render_threads(result.threads),
+        render_reels(result.reels),
+    ]
     if result.warnings:
         warnings = "\n".join(f"• {escape(item)}" for item in result.warnings)
         sections.append(f"<b>⚠️ Предупреждения</b>\n{warnings}")
@@ -175,7 +122,7 @@ def render_failure(mode: SourceMode, chat_id: int, message_id: int, error: BaseE
             f"Ошибка: <code>{escape(type(error).__name__)}</code>",
             f"<blockquote>{escape(str(error)[:1500])}</blockquote>",
             "",
-            "Ничего в канал не опубликовано. Перешли голосовое боту в личку, "
-            "чтобы попробовать снова.",
+            "Проверь, появился ли тизер под голосовым. Чтобы повторить, перешли "
+            "голосовое боту в личку: тизер, тайм-коды и черновики придут сюда.",
         ]
     )

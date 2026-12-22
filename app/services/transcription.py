@@ -8,7 +8,7 @@ from typing import Any, Protocol
 from app.config import Settings
 from app.models.transcript import ChunkTranscript, TranscriptSegment
 from app.services.audio import AudioChunk
-from app.services.groq_client import GroqClient
+from app.services.groq_client import GroqClient, GroqQuotaError
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +45,7 @@ class GroqTranscriber:
         self._settings = settings
 
     async def transcribe_chunk(self, chunk: AudioChunk) -> ChunkTranscript:
-        settings = self._settings
-        payload = await self._client.transcribe_file(
-            chunk.path,
-            model=settings.groq_whisper_model,
-            language=settings.transcript_language or None,
-        )
+        payload = await self._transcribe(chunk)
         segments = _parse_segments(payload)
         text = str(payload.get("text", "") or "").strip()
 
@@ -73,3 +68,32 @@ class GroqTranscriber:
             segments=segments,
             text=text,
         )
+
+    async def _transcribe(self, chunk: AudioChunk) -> dict[str, Any]:
+        """Main Whisper model; its turbo sibling when the hourly limit is used up.
+
+        Groq counts audio seconds per hour separately for each model, so turbo
+        finishes the recording now instead of leaving the job asleep for an hour.
+        """
+        settings = self._settings
+        language = settings.transcript_language or None
+        fallback = settings.groq_whisper_fallback_model
+        if not fallback or fallback == settings.groq_whisper_model:
+            return await self._client.transcribe_file(
+                chunk.path, model=settings.groq_whisper_model, language=language
+            )
+        try:
+            return await self._client.transcribe_file(
+                chunk.path,
+                model=settings.groq_whisper_model,
+                language=language,
+                max_wait=settings.groq_fallback_after_seconds,
+            )
+        except GroqQuotaError:
+            logger.warning(
+                "%s is rate limited; chunk %s goes to %s",
+                settings.groq_whisper_model,
+                chunk.index,
+                fallback,
+            )
+            return await self._client.transcribe_file(chunk.path, model=fallback, language=language)

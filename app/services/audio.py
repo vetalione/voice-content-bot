@@ -1,17 +1,21 @@
 """Audio preprocessing: ffmpeg discovery, downsampling and overlapped chunking.
 
-Strategy for a 15-60 minute recording:
+Strategy for a 15-75 minute recording:
 
 1. Probe the real duration (ffprobe, else parse ffmpeg output, else trust the
    duration Telegram reported).
-2. If the original file already fits under ``MAX_STT_UPLOAD_MB`` and has a
-   format Groq accepts, upload it untouched — a Telegram ``.oga`` voice note of
-   20 minutes is only a few MB, so this is the common path.
+2. If the original file already fits under ``MAX_STT_UPLOAD_MB``, has a format
+   Groq accepts and is not longer than ``MAX_STT_REQUEST_MINUTES``, upload it
+   untouched — a Telegram ``.oga`` voice note of 20 minutes is only a few MB, so
+   this is the common path.
 3. Otherwise transcode to mono / 16 kHz / low-bitrate (defaults to mp3, whose
    encoder is present in every ffmpeg build). 60 minutes lands around 14 MB.
 4. If it is *still* too large, split into chunks with a small overlap so no word
    is lost at a boundary. Chunk length is the smaller of the configured value
-   and whatever fits the upload limit at the measured bitrate.
+   and whatever fits the upload limit at the measured bitrate. Recordings longer
+   than ``MAX_STT_REQUEST_MINUTES`` are split whatever their size, because Groq
+   limits audio seconds per hour. That split copies the original audio stream, so
+   it costs no quality and almost no CPU.
 """
 
 from __future__ import annotations
@@ -205,9 +209,24 @@ class AudioProcessor:
         return destination
 
     async def extract_chunk(
-        self, source: Path, destination: Path, offset: float, length: float
+        self, source: Path, destination: Path, offset: float, length: float, *, copy: bool = False
     ) -> Path:
+        """Cut one piece; ``copy`` keeps the original stream, so it is fast and lossless."""
         settings = self._settings
+        codec = (
+            ["-c", "copy"]
+            if copy
+            else [
+                "-ac",
+                "1",
+                "-ar",
+                str(settings.audio_target_sample_rate),
+                "-c:a",
+                settings.audio_target_codec,
+                "-b:a",
+                settings.audio_target_bitrate,
+            ]
+        )
         code, output = await self._run(
             [
                 "-y",
@@ -218,14 +237,7 @@ class AudioProcessor:
                 "-i",
                 str(source),
                 "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                str(settings.audio_target_sample_rate),
-                "-c:a",
-                settings.audio_target_codec,
-                "-b:a",
-                settings.audio_target_bitrate,
+                *codec,
                 str(destination),
             ]
         )
@@ -297,7 +309,15 @@ class AudioProcessor:
         limit = settings.max_stt_upload_bytes
         extension = source.suffix.lower()
 
-        if size <= limit and extension in GROQ_SUPPORTED_EXTENSIONS:
+        accepted = extension in GROQ_SUPPORTED_EXTENSIONS
+        long = duration > settings.max_stt_request_seconds
+
+        if long and accepted and self.ffmpeg_available:
+            try:
+                return await self._split(source, workdir, duration, size / duration, copy=True)
+            except AudioProcessingError as error:
+                logger.warning("Lossless split failed, re-encoding instead: %s", error)
+        elif size <= limit and accepted:
             logger.info(
                 "Uploading original audio as-is (%.1f MB, %.0fs)",
                 size / 1024 / 1024,
@@ -327,7 +347,7 @@ class AudioProcessor:
         if not duration:
             duration = await self.probe_duration(converted, fallback=reported_duration)
 
-        if converted_size <= limit:
+        if converted_size <= limit and not long:
             return PreparedAudio(
                 chunks=[AudioChunk(index=0, path=converted, offset_seconds=0.0, duration=duration)],
                 duration=duration,
@@ -336,13 +356,25 @@ class AudioProcessor:
             )
 
         bytes_per_second = converted_size / duration if duration else 0.0
+        return await self._split(converted, workdir, duration, bytes_per_second)
+
+    async def _split(
+        self,
+        source: Path,
+        workdir: Path,
+        duration: float,
+        bytes_per_second: float,
+        *,
+        copy: bool = False,
+    ) -> PreparedAudio:
         plan = self.plan_chunks(duration, bytes_per_second)
-        logger.info("Splitting into %s chunks", len(plan))
+        logger.info("Splitting %.0fs into %s chunks", duration, len(plan))
+        suffix = source.suffix if copy else f".{self._settings.audio_target_ext}"
 
         chunks: list[AudioChunk] = []
         for index, (offset, length, overlap) in enumerate(plan):
-            target = workdir / f"chunk-{index:03d}.{settings.audio_target_ext}"
-            await self.extract_chunk(converted, target, offset, length)
+            target = workdir / f"chunk-{index:03d}{suffix}"
+            await self.extract_chunk(source, target, offset, length, copy=copy)
             chunks.append(
                 AudioChunk(
                     index=index,
@@ -352,4 +384,4 @@ class AudioProcessor:
                     overlap_seconds=overlap,
                 )
             )
-        return PreparedAudio(chunks=chunks, duration=duration, transcoded=True, split=True)
+        return PreparedAudio(chunks=chunks, duration=duration, transcoded=not copy, split=True)
